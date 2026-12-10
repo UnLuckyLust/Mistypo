@@ -1,0 +1,19 @@
+build/
+*.obj
+*.pdb
+PROJECT.md
+/target/
+/dist/
+/release-assets/
+/.mistypo-update-*/
+
+# Local QA and editor settings
+/tests-local/
+/.vscode/
+/.idea/
+/.codex/
+/.cursor/
+/AGENTS.local.md
+/.env
+/.env.local
+*.log

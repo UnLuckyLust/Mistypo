@@ -1,0 +1,165 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v1.*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    outputs:
+      release_asset: ${{ steps.release.outputs.asset }}
+      release_sha256: ${{ steps.release.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Use stable Rust and check formatting
+        shell: pwsh
+        run: |
+          rustup update stable --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup component add rustfmt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo fmt --all --check
+
+      - name: Check the public Rust workspace
+        shell: pwsh
+        run: cargo check --locked --all-targets
+
+      - name: Validate stable release tag and build update asset
+        id: release
+        if: github.repository == 'UnLuckyLust/mistypo' && github.event_name == 'push' && github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RELEASE_TAG -cnotmatch '^v1\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw 'Release tags must use the stable v1.x.y format.'
+          }
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = ($metadata.packages | Where-Object name -CEQ 'mistypo').version
+          if (!$version -or $env:RELEASE_TAG -cne "v$version") {
+            throw 'Release tag does not exactly match the Mistypo Cargo package version.'
+          }
+          $target = 'x86_64-pc-windows-msvc'
+          cargo build --locked --release --bin Mistypo --target $target --target-dir target
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Get-Item -LiteralPath "target/$target/release/Mistypo.exe"
+          if ($exe.VersionInfo.ProductVersion -cne $version) {
+            throw 'The executable version does not match the release tag.'
+          }
+
+          $reader = [IO.BinaryReader]::new($exe.OpenRead())
+          try {
+            if ($reader.BaseStream.Length -lt 64 -or $reader.ReadUInt16() -ne 0x5a4d) {
+              throw 'Mistypo.exe is not a Windows PE executable.'
+            }
+            $reader.BaseStream.Position = 0x3c
+            $offset = $reader.ReadUInt32()
+            if ($offset -lt 64 -or $offset -gt $reader.BaseStream.Length - 6) {
+              throw 'The executable has an invalid PE header.'
+            }
+            $reader.BaseStream.Position = $offset
+            if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {
+              throw 'The executable is not a Windows x64 build.'
+            }
+          } finally {
+            $reader.Dispose()
+          }
+
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $asset = 'Mistypo.exe'
+          Copy-Item -LiteralPath $exe.FullName -Destination "dist/$asset" -Force
+          $hash = (Get-FileHash -LiteralPath "dist/$asset" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "asset=$asset" >> $env:GITHUB_OUTPUT
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+
+      - name: Store the validated executable
+        if: steps.release.outputs.asset != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: mistypo-release
+          if-no-files-found: error
+          path: dist/${{ steps.release.outputs.asset }}
+
+  release:
+    needs: build
+    if: github.repository == 'UnLuckyLust/mistypo' && github.event_name == 'push' && github.ref_type == 'tag' && needs.build.outputs.release_asset != ''
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: mistypo-release
+          path: release-assets
+      - name: Upload as a draft, verify GitHub asset digest, then publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: UnLuckyLust/mistypo
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_ASSET: ${{ needs.build.outputs.release_asset }}
+          RELEASE_SHA256: ${{ needs.build.outputs.release_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REPOSITORY -ine 'UnLuckyLust/mistypo' -or $env:GH_REPO -cne 'UnLuckyLust/mistypo') {
+            throw 'Mistypo releases may only publish from UnLuckyLust/mistypo.'
+          }
+          $tag = $env:RELEASE_TAG
+          if ($tag -cnotmatch '^v1\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' -or
+              $env:RELEASE_ASSET -cne 'Mistypo.exe') {
+            throw 'Invalid release tag or asset name.'
+          }
+          $exe = "release-assets/$env:RELEASE_ASSET"
+          $localHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($env:RELEASE_SHA256 -cnotmatch '^[0-9a-f]{64}$' -or $localHash -cne $env:RELEASE_SHA256) {
+            throw 'Release checksum does not match the executable.'
+          }
+
+          $notesPath = Join-Path $env:RUNNER_TEMP 'mistypo-release-notes.md'
+          $notes = (Get-Content -LiteralPath .github/RELEASE_NOTES.md -Raw).TrimEnd()
+          $checksumLine = ('`{0}`: `{1}`' -f $env:RELEASE_ASSET, $localHash)
+          "$notes`n`n## SHA-256 checksum`n`n$checksumLine" | Set-Content -LiteralPath $notesPath -Encoding utf8
+
+          gh release create $tag $exe --verify-tag --draft --title "Mistypo $tag" --notes-file $notesPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $releaseUrl = "repos/$env:GH_REPO/releases?per_page=100"
+          $verifiedId = $null
+          for ($attempt = 0; $attempt -lt 6; $attempt++) {
+            $draft = gh api $releaseUrl | ConvertFrom-Json | Where-Object { $_.draft -and $_.tag_name -ceq $tag } | Select-Object -First 1
+            if ($LASTEXITCODE -eq 0 -and $draft.draft -and $draft.tag_name -ceq $tag) {
+              $matchingAssets = @($draft.assets | Where-Object name -CEQ $env:RELEASE_ASSET)
+              if (@($draft.assets).Count -eq 1 -and $matchingAssets.Count -eq 1 -and
+                  $matchingAssets[0].state -ceq 'uploaded' -and
+                  $matchingAssets[0].digest -ceq "sha256:$localHash" -and
+                  $matchingAssets[0].size -eq (Get-Item -LiteralPath $exe).Length) {
+                $verifiedId = [long]$draft.id
+                break
+              }
+            }
+            Start-Sleep -Seconds 2
+          }
+          if (!$verifiedId) {
+            throw 'GitHub did not verify the digest and size. The release remains a draft.'
+          }
+          gh api --method PATCH "repos/$env:GH_REPO/releases/$verifiedId" -F draft=false --silent
+          exit $LASTEXITCODE
